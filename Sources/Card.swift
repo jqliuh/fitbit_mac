@@ -32,7 +32,7 @@ final class CardModel: ObservableObject {
     }
     var displaySleep: String? {
         guard let sleep = snapshot?.sleep, sleep.day == today else { return nil }
-        return Self.sleepText(sleep.minutesAsleep)
+        return Self.sleepText(sleep.totalMinutesAsleep)
     }
 
     func start() {
@@ -302,10 +302,11 @@ struct Card: View {
         let deepSleep = sleep?.deepSleepMinutes
         return VStack(alignment: .leading, spacing: 10) {
             HStack(alignment: .top, spacing: 8) {
-                metric("Main sleep", style: .sleep, value: sleep.map { CardModel.sleepText($0.minutesAsleep) },
+                metric("Total sleep", style: .sleep, value: sleep.map { CardModel.sleepText($0.totalMinutesAsleep) },
                        day: sleep?.day, highlighted: true)
                 metric("Deep sleep", style: .deepSleep, value: deepSleep.map(CardModel.sleepText),
-                       day: deepSleep == nil ? nil : sleep?.day, highlighted: true, emptyText: "No stage data")
+                       day: deepSleep == nil ? nil : sleep?.day, highlighted: true,
+                       emptyText: "No stage data", partial: sleep?.deepSleepIsPartial == true)
             }
             HStack(alignment: .top, spacing: 8) {
                 metric("Resting heart rate", style: .heart, value: model.snapshot?.restingHeartRate.map { "\($0.value) bpm" },
@@ -338,8 +339,9 @@ struct Card: View {
     }
 
     private func metric(_ title: String, style: MetricStyle, value: String?, day: String?, highlighted: Bool = false,
-                        emptyText: String = "No recent data") -> some View {
-        VStack(alignment: .leading, spacing: 4) {
+                        emptyText: String = "No recent data", partial: Bool = false) -> some View {
+        let dayText = day.map { ($0 == model.today ? "Today" : $0) + (partial ? " · partial" : "") }
+        return VStack(alignment: .leading, spacing: 4) {
             HStack(spacing: 6) {
                 Image(systemName: style.symbol).accessibilityHidden(true)
                 Text(title).lineLimit(1)
@@ -352,9 +354,9 @@ struct Card: View {
                 .lineLimit(1)
                 .minimumScaleFactor(0.7)
                 .frame(height: highlighted ? 44 : nil)
-            Text(day.map { $0 == model.today ? "Today" : $0 } ?? emptyText)
+            Text(dayText ?? emptyText)
                 .font(.system(size: 11))
-                .foregroundStyle(day == nil || day == model.today ? secondaryInk : warningInk)
+                .foregroundStyle(partial || (day != nil && day != model.today) ? warningInk : secondaryInk)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding(12)

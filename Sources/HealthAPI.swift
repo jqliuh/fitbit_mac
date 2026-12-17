@@ -7,8 +7,9 @@ struct Measurement<Value> {
 
 struct SleepMeasurement {
     let day: String
-    let minutesAsleep: Int
+    let totalMinutesAsleep: Int
     let deepSleepMinutes: Int?
+    let deepSleepIsPartial: Bool
 }
 
 struct HealthSnapshot {
@@ -34,14 +35,27 @@ struct HealthAPI {
         let tomorrow = calendar.date(byAdding: .day, value: 1, to: now) ?? now
         let start = Self.dayKey(from)
         let end = Self.dayKey(tomorrow)
-        async let sleep = query("sleep", field: "sleep.interval.civil_end_time", from: start, to: end, token: accessToken)
+        async let sleep = query("sleep", field: "sleep.interval.civil_end_time", from: start, to: end,
+                                token: accessToken, sourceFamily: "google-sources")
         async let heart = query("daily-resting-heart-rate", field: "daily_resting_heart_rate.date", from: start, to: end, token: accessToken)
         async let variability = query("daily-heart-rate-variability", field: "daily_heart_rate_variability.date", from: start, to: end, token: accessToken)
         return try await HealthSnapshot(
-            sleep: sleep.compactMap { $0.sleep?.measurement }.max { $0.day < $1.day },
+            sleep: Self.dailySleep(sleep),
             restingHeartRate: heart.compactMap { $0.dailyRestingHeartRate?.measurement }.max { $0.day < $1.day },
             hrv: variability.compactMap { $0.dailyHeartRateVariability?.measurement }.max { $0.day < $1.day },
             fetchedAt: .now
+        )
+    }
+
+    private static func dailySleep(_ points: [Point]) -> SleepMeasurement? {
+        let sessionsByDay = Dictionary(grouping: points.compactMap { $0.sleep?.session }, by: \.day)
+        guard let day = sessionsByDay.keys.max(), let sessions = sessionsByDay[day] else { return nil }
+        let deepMinutes = sessions.compactMap(\.deepSleepMinutes)
+        return SleepMeasurement(
+            day: day,
+            totalMinutesAsleep: sessions.reduce(0) { $0 + $1.minutesAsleep },
+            deepSleepMinutes: deepMinutes.isEmpty ? nil : deepMinutes.reduce(0, +),
+            deepSleepIsPartial: !deepMinutes.isEmpty && deepMinutes.count < sessions.count
         )
     }
 
@@ -56,11 +70,12 @@ struct HealthAPI {
         return String(format: "%04d-%02d-%02d", parts.year ?? 0, parts.month ?? 0, parts.day ?? 0)
     }
 
-    private func query(_ type: String, field: String, from: String, to: String, token: String) async throws -> [Point] {
+    private func query(_ type: String, field: String, from: String, to: String, token: String,
+                       sourceFamily: String = "google-wearables") async throws -> [Point] {
         var url = URLComponents(string: "https://health.googleapis.com/v4/users/me/dataTypes/\(type)/dataPoints:reconcile")!
         let filters: [URLQueryItem] = [
             .init(name: "filter", value: "\(field) >= \"\(from)\" AND \(field) < \"\(to)\""),
-            .init(name: "dataSourceFamily", value: "users/me/dataSourceFamilies/google-wearables")
+            .init(name: "dataSourceFamily", value: "users/me/dataSourceFamilies/\(sourceFamily)")
         ]
         var points: [Point] = []
         var pageToken: String?
@@ -159,11 +174,36 @@ private struct HRV: Decodable {
 }
 
 private struct Sleep: Decodable {
+    struct Session {
+        let day: String
+        let minutesAsleep: Int
+        let deepSleepMinutes: Int?
+    }
+
     struct Interval: Decodable {
+        struct CivilEndTime: Decodable { let date: CivilDay }
+
         let endTime: String
         let endUtcOffset: String?
+        let civilEndTime: CivilEndTime?
+
+        var endDay: String? {
+            if let civilEndTime { return civilEndTime.date.key }
+
+            guard let date = Sleep.timestamp(endTime) else { return nil }
+            let zone = endUtcOffset.flatMap { Double($0.dropLast()) }.flatMap { offset in
+                abs(offset) <= 64_800 ? TimeZone(secondsFromGMT: Int(offset)) : nil
+            } ?? .autoupdatingCurrent
+            return HealthAPI.dayKey(date, zone: zone)
+        }
     }
-    struct Metadata: Decodable { let mainSleep: Bool? }
+
+    struct Stage: Decodable {
+        let type: String?
+        let startTime: String?
+        let endTime: String?
+    }
+
     struct Summary: Decodable {
         struct StageSummary: Decodable {
             let type: String?
@@ -179,24 +219,39 @@ private struct Sleep: Decodable {
     }
 
     let interval: Interval
-    let metadata: Metadata?
+    let stages: [Stage]?
     let summary: Summary?
 
-    var measurement: SleepMeasurement? {
-        guard metadata?.mainSleep == true, let summary,
-              let minutes = summary.minutesAsleep?.value, minutes > 0 else { return nil }
-        let iso = ISO8601DateFormatter()
-        var date = iso.date(from: interval.endTime)
-        if date == nil {
-            iso.formatOptions.insert(.withFractionalSeconds)
-            date = iso.date(from: interval.endTime)
+    var session: Session? {
+        guard let summary, let minutes = summary.minutesAsleep?.value, minutes > 0,
+              let day = interval.endDay else { return nil }
+        let deepMinutes = summary.deepSleepMinutes ?? deepMinutesFromStages
+        return Session(day: day, minutesAsleep: minutes,
+                       deepSleepMinutes: deepMinutes.flatMap { (0...minutes).contains($0) ? $0 : nil })
+    }
+
+    private var deepMinutesFromStages: Int? {
+        guard let stages else { return nil }
+        let deepStages = stages.filter { $0.type == "DEEP" }
+        if deepStages.isEmpty {
+            return stages.contains { $0.type == "LIGHT" || $0.type == "REM" } ? 0 : nil
         }
-        guard let date else { return nil }
-        let zone = interval.endUtcOffset.flatMap { Double($0.dropLast()) }.flatMap { offset in
-            abs(offset) <= 64_800 ? TimeZone(secondsFromGMT: Int(offset)) : nil
-        } ?? .autoupdatingCurrent
-        let deepMinutes = summary.deepSleepMinutes.flatMap { (0...minutes).contains($0) ? $0 : nil }
-        return SleepMeasurement(day: HealthAPI.dayKey(date, zone: zone),
-                                minutesAsleep: minutes, deepSleepMinutes: deepMinutes)
+
+        var seconds: TimeInterval = 0
+        for stage in deepStages {
+            guard let startTime = stage.startTime, let endTime = stage.endTime,
+                  let start = Self.timestamp(startTime), let end = Self.timestamp(endTime), end > start else {
+                return nil
+            }
+            seconds += end.timeIntervalSince(start)
+        }
+        return Int((seconds / 60).rounded())
+    }
+
+    private static func timestamp(_ text: String) -> Date? {
+        let iso = ISO8601DateFormatter()
+        if let date = iso.date(from: text) { return date }
+        iso.formatOptions.insert(.withFractionalSeconds)
+        return iso.date(from: text)
     }
 }
