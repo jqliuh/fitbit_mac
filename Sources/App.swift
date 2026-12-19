@@ -96,7 +96,7 @@ final class GlanceDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSW
         if let sleep = model.displaySleep {
             button.title = sleep
             button.imagePosition = .imageLeading
-            button.toolTip = "Fitbit Glance · Today’s main sleep \(sleep)"
+            button.toolTip = "Fitbit Glance · Today’s total sleep \(sleep)"
         } else {
             button.title = ""
             button.imagePosition = .imageOnly
